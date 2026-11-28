@@ -60,8 +60,9 @@ from process_orientation import (   # same folder as this script
 )
 
 # ------------------------------- settings -----------------------------------
-INPUT_FILE = f"{SESSION_NAME}.csv"   # looked up in SESSION_DIR
-POSITION_DIR = r"C:\Users\Frank\OneDrive - University of Waterloo\01 University of Waterloo\01 University of Waterloo [BME]\01 Terms\4A\BME 461 [Capstone]\Code\Bluetooth Connection and Recording\Processing Data\Positioning"
+HERE = os.path.dirname(os.path.abspath(__file__))
+INPUT_FILE = f"{SESSION_NAME}.csv"
+POSITION_DIR = os.path.join(HERE, "Processing Data", "Positioning")
 
 SHOW_PLOTS = True        # open plot windows (PNGs are always saved too)
 TRACK_Z = True          # True: track height (z) too.  False: ignore vertical motion
@@ -73,6 +74,10 @@ PASS1_KP = 0.3           # weak gravity correction for the first (stillness-find
 STILL_KP = 2.0           # gravity correction strength while stationary (pass 2)
 MOVE_KP = 0.6            # gravity correction while moving (pass 2); must be > 0. Higher
                          # rejects tilt drift better but shortens real pushes (~5 % at 0.6)
+ACC_RANGE_G = 16.0          # synced automatically from GUI (2, 4, 8, or 16 g)
+IMPACT_G_THRESH = 3.0       # g (linear accel magnitude threshold for impact)
+IMPACT_JERK_THRESH = 150.0  # g/s (rate of change of linear accel for impact)
+
 G = 9.80665              # m/s^2 per g
 # -----------------------------------------------------------------------------
 
@@ -97,9 +102,12 @@ def detect_still(lin_mps2, gyro_dps):
     return (g_ok & l_ok).to_numpy().copy()
 
 
-def quality_warnings(dev, gyr, still, v):
+def quality_warnings(dev, acc_g, gyr, still, v):
     """Print plain-language warnings when the data can't give a trustworthy path."""
     warn = []
+    if np.abs(acc_g).max() >= 0.985 * ACC_RANGE_G:
+        warn.append(f"accel hit {np.abs(acc_g).max():.2f} g (near +/-+/-{ACC_RANGE_G:g}g limit) - "
+                    "high-speed stop or impact may be clipping")
     # BMI160 full-scale ranges (deg/s). Clipping = many samples pinned at the top.
     sat = False
     for rng_dps in (125, 250, 500, 1000, 2000):
@@ -216,7 +224,43 @@ def process(path, show_plots=False):
         a_plane = plane_accel(q_rel)
         v, p = integrate_with_zupt(a_plane, still, dt)
 
-        quality_warnings(dev, gyr, still, v)
+        # --- Algorithm / Math Debug Summary ---
+        g0_norm = float(np.linalg.norm(g0))
+        lin_raw_max = float(np.abs(a_plane).max())
+        a_moving = a_plane[~still] if (~still).any() else np.zeros((1, 3))
+        print(f"[DEBUG][{dev}][Position] g0 baseline (g): [{g0[0]:+.4f}, {g0[1]:+.4f}, {g0[2]:+.4f}] | |g0|={g0_norm:.4f}g (scale err={(g0_norm-1.0)*G:+.4f} m/s^2)")
+        print(f"[DEBUG][{dev}][Position] World 'up' unit vec: [{up[0]:+.4f}, {up[1]:+.4f}, {up[2]:+.4f}] | TRACK_Z={TRACK_Z}")
+        print(f"[DEBUG][{dev}][Position] ZUPT thresholds: gyro<{GYRO_STILL_DPS} dps, |a_lin|<{LIN_STILL_MPS2} m/s^2, win={STILL_WINDOW_S}s -> still={still.mean()*100:.1f}% ({still.sum()}/{len(still)} samples)")
+        print(f"[DEBUG][{dev}][Position] Mahony gains: PASS1_KP={PASS1_KP}, STILL_KP={STILL_KP}, MOVE_KP={MOVE_KP}")
+        print(f"[DEBUG][{dev}][Position] Linear accel (gravity removed, m/s^2): overall_max={lin_raw_max:.3f}, moving_peak=[x:{np.abs(a_moving[:,0]).max():.3f}, y:{np.abs(a_moving[:,1]).max():.3f}, z:{np.abs(a_moving[:,2]).max():.3f}]")
+        print(f"[DEBUG][{dev}][Position] Integrated displacement (m): end=({p[-1,0]:+.3f}, {p[-1,1]:+.3f}, {p[-1,2]:+.3f}) | z_range=[{p[:,2].min():+.3f}, {p[:,2].max():+.3f}]")
+
+        quality_warnings(dev, acc_g, gyr, still, v)
+        # --- Dual-Method Impact / Initial Contact Detection (+/- 10 ms window) ---
+        a_mag_g = np.linalg.norm(a_plane, axis=1) / G
+        jerk_gs = np.abs(np.gradient(a_mag_g, dt))
+        win_10ms = max(1, int(round(0.010 * FS)))
+
+        def _report_impact(mask, label, values, unit):
+            hits = np.flatnonzero(mask)
+            if len(hits) == 0:
+                print(f"[DEBUG][{dev}][Impact-{label}] No events above threshold")
+                return
+            splits = np.flatnonzero(np.diff(hits) > int(0.25 * FS)) + 1
+            for idx, ev in enumerate(np.split(hits, splits), 1):
+                ic_idx = int(ev[0])
+                pk_idx = int(ev[np.argmax(values[ev])])
+                w0 = max(0, ic_idx - win_10ms)
+                w1 = min(len(tt), ic_idx + win_10ms + 1)
+                print(
+                    f"[DEBUG][{dev}][Impact-{label} #{idx}] IC={tt[ic_idx]:.4f}s (sample {ic_idx}) | "
+                    f"peak={values[pk_idx]:.2f} {unit} @ {tt[pk_idx]:.4f}s | "
+                    f"+/-10ms=[{tt[w0]:.4f}s..{tt[w1-1]:.4f}s] ({w1-w0} samples)"
+                )
+
+        _report_impact(a_mag_g > IMPACT_G_THRESH, "Accel", a_mag_g, "g")
+        _report_impact(jerk_gs > IMPACT_JERK_THRESH, "Jerk", jerk_gs, "g/s")
+        
         tt = t - t[0]
         path_len = float(np.sum(np.linalg.norm(np.diff(p, axis=0), axis=1)))
         zinfo = (f", height {p[:, 2].min():+.2f} to {p[:, 2].max():+.2f} m, "

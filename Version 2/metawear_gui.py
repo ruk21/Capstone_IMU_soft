@@ -41,6 +41,13 @@ try:
 except ImportError:
     Image = ImageTk = None
 
+try:
+    import tkinter as tk
+    from tkinter import filedialog, messagebox, ttk
+    from tkinter.scrolledtext import ScrolledText
+except ImportError:
+    tk = None
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 os.chdir(HERE)                  # the MetaWear SDK keeps a ".metawear" cache here
 if HERE not in sys.path:
@@ -377,11 +384,19 @@ class App:
         self.var_delay = tk.StringVar(value=f"{rec.START_DELAY_S:g}")
         self.var_process = tk.BooleanVar(value=True)
         self.var_trackz = tk.BooleanVar(value=True)
-        self.var_auto3d = tk.BooleanVar(value=True)   # open 3-D viewer after each test
+        self.var_auto3d = tk.BooleanVar(value=False)   # open 3-D viewer after each test
+        self.var_odr = tk.StringVar(value="200")
+        self.var_acc_g = tk.StringVar(value="16")
+        self.var_gyro_dps = tk.StringVar(value="2000")
+        self.var_imp_g = tk.StringVar(value="3.0")
+        self.var_imp_jerk = tk.StringVar(value="150.0")
         self._last_stem = None
         self.var_preview = tk.StringVar(value="")
-        self.board_vars = {label: tk.BooleanVar(value=True) for label in rec.DEVICES}
+        self.board_vars = {label: tk.BooleanVar(value=False) for label in rec.DEVICES}
         self.board_status = {}
+
+        self.var_basedir = tk.StringVar(value=HERE)
+        self._apply_base_dir(self.var_basedir.get())
 
         self._build()
         self._apply_state("disconnected")
@@ -441,6 +456,14 @@ class App:
             e = ttk.Entry(grid, textvariable=var, width=width)
             e.grid(row=r, column=1, sticky="w", padx=6, pady=2)
             self.entries.append(e)
+        dir_row = ttk.Frame(f)
+        dir_row.pack(fill="x", padx=6, pady=(2, 4))
+        ttk.Label(dir_row, text="Save folder").pack(side="left")
+        e_dir = ttk.Entry(dir_row, textvariable=self.var_basedir, width=26)
+        e_dir.pack(side="left", padx=6, fill="x", expand=True)
+        self.entries.append(e_dir)
+        self.btn_browse = ttk.Button(dir_row, text="Browse...", command=self._on_browse_dir)
+        self.btn_browse.pack(side="left")
         self.chk_process = ttk.Checkbutton(
             f, text="Process automatically after recording",
             variable=self.var_process)
@@ -461,17 +484,51 @@ class App:
         self.lbl_progress.pack(anchor="w", padx=6)
         self.lbl_status = ttk.Label(f, text="")
         self.lbl_status.pack(anchor="w", padx=6, pady=(0, 4))
+        #-- labels for Hz and G, and Gyro and accel range 
+        hw_row = ttk.Frame(f)
+        hw_row.pack(fill="x", padx=6, pady=(2, 2))
+        ttk.Label(hw_row, text="Rate (Hz)").pack(side="left")
+        cmb_odr = ttk.Combobox(hw_row, textvariable=self.var_odr,
+                                values=["200", "400", "800"], state="readonly", width=5)
+        cmb_odr.pack(side="left", padx=(4, 8))
+        self.entries.append(cmb_odr)
+
+        ttk.Label(hw_row, text="Accel (g)").pack(side="left")
+        cmb_g = ttk.Combobox(hw_row, textvariable=self.var_acc_g,
+                            values=["2", "4", "8", "16"], state="readonly", width=4)
+        cmb_g.pack(side="left", padx=(4, 8))
+        self.entries.append(cmb_g)
+
+        ttk.Label(hw_row, text="Gyro (dps)").pack(side="left")
+        cmb_gyr = ttk.Combobox(hw_row, textvariable=self.var_gyro_dps,
+                                values=["125", "250", "500", "1000", "2000"], state="readonly", width=5)
+        cmb_gyr.pack(side="left", padx=4)
+        self.entries.append(cmb_gyr)
+
+        imp_row = ttk.Frame(f)
+        imp_row.pack(fill="x", padx=6, pady=(2, 4))
+        ttk.Label(imp_row, text="Impact G").pack(side="left")
+        e_g = ttk.Entry(imp_row, textvariable=self.var_imp_g, width=5)
+        e_g.pack(side="left", padx=(4, 10))
+        self.entries.append(e_g)
+
+        ttk.Label(imp_row, text="Jerk (g/s)").pack(side="left")
+        e_jk = ttk.Entry(imp_row, textvariable=self.var_imp_jerk, width=6)
+        e_jk.pack(side="left", padx=4)
+        self.entries.append(e_jk)        
 
         # 3. results
         f = ttk.LabelFrame(left, text="3. Results")
         f.pack(fill="x", pady=4)
         row = ttk.Frame(f)
         row.pack(fill="x", padx=6, pady=4)
-        for text, getter in (("Session Data", lambda: rec.SESSION_DIR),
-                             ("Orientation", lambda: ori.ORIENTATION_DIR),
-                             ("Positioning", lambda: pos.POSITION_DIR)):
-            ttk.Button(row, text=text,
-                       command=lambda g=getter: self._open_folder(g())).pack(side="left", padx=2)
+        ttk.Button(row, text="Open Test Folder",
+                   command=lambda: self._open_folder(
+                       self._session_dir(self._pick_stem()))).pack(side="left", padx=2)
+        ttk.Button(row, text="Open All Tests Folder",
+                   command=lambda: self._open_folder(
+                       os.path.join(os.path.abspath(self.var_basedir.get().strip() or HERE), "Tests")
+                   )).pack(side="left", padx=2)
         self.btn_reprocess = ttk.Button(f, text="Re-process saved session (name above)",
                                         command=self._on_reprocess)
         self.btn_reprocess.pack(anchor="w", padx=6, pady=(0, 2))
@@ -483,7 +540,9 @@ class App:
                    command=self._on_open_3d).pack(side="left", padx=2)
         ttk.Checkbutton(f, text="Open interactive 3D plot automatically after each test",
                         variable=self.var_auto3d).pack(anchor="w", padx=6, pady=(0, 6))
+        
 
+        
         # preview
         ttk.Label(right, text="Preview").pack(anchor="w")
         self.cmb_preview = ttk.Combobox(right, textvariable=self.var_preview,
@@ -500,6 +559,77 @@ class App:
         self.log = ScrolledText(lf, height=12, wrap="word", state="disabled")
         self.log.pack(fill="both", expand=True, padx=4, pady=4)
 
+    def _session_dir(self, session_name=None):
+        base_dir = os.path.abspath(self.var_basedir.get().strip() or HERE)
+        stem = clean_name(session_name or self.var_name.get())
+        if stem:
+            return os.path.join(base_dir, "Tests", stem)
+        return os.path.join(base_dir, "Tests")
+    
+    def _save_log_file(self, base_dir, session_name):
+        try:
+            log_dir = os.path.join(self._session_dir(session_name), "Session Data")
+            os.makedirs(log_dir, exist_ok=True)
+            log_path = os.path.join(log_dir, f"{session_name}_log.txt")
+
+            keep_prefixes = (
+                "Recording '",
+                "Stopped early",
+                "Height (z) tracking",
+                "[DEBUG]",
+                "WARNING:",
+            )
+            keep_substrings = (
+                "samples",
+                "sample rate:",
+                "stationary ",
+                "WARNING:",
+                "failed:",
+            )
+
+            raw_lines = self.log.get("1.0", "end").splitlines()
+            clean_lines = [
+                ln.strip() for ln in raw_lines
+                if ln.strip() and (
+                    ln.strip().startswith(keep_prefixes)
+                    or any(sub in ln for sub in keep_substrings)
+                )
+            ]
+
+            with open(log_path, "w", encoding="utf-8") as f:
+                f.write(f"=== Debug & Math Log: {session_name} ===\n")
+                f.write("\n".join(clean_lines) + "\n")
+            print(f"Saved debug log to {log_path}")
+        except Exception as e:  # noqa: BLE001
+            print(f"Could not save log file: {e}")
+
+    def _apply_base_dir(self, base_dir, session_name=None):
+        test_root = self._session_dir(session_name)
+        rec.SESSION_DIR = os.path.join(test_root, "Session Data")
+        ori.SESSION_DIR = rec.SESSION_DIR
+        ori.ORIENTATION_DIR = os.path.join(test_root, "Orientation")
+        pos.POSITION_DIR = os.path.join(test_root, "Positioning")
+
+    def _on_browse_dir(self):
+        init_dir = self.var_basedir.get() or HERE
+        code = (
+            "import tkinter as tk; from tkinter import filedialog; "
+            "r = tk.Tk(); r.withdraw(); r.attributes('-topmost', True); "
+            f"print(filedialog.askdirectory(initialdir={init_dir!r}, "
+            "title='Select base folder for Session Data and Processing Data'))"
+        )
+        try:
+            chosen = subprocess.check_output(
+                [sys.executable, "-c", code], text=True
+            ).strip()
+        except Exception as e:  # noqa: BLE001
+            messagebox.showerror("Folder picker error", str(e))
+            return
+
+        if chosen:
+            self.var_basedir.set(chosen)
+            self._apply_base_dir(chosen)
+            print(f"Output base folder set to: {chosen}")
     # ---- state ---------------------------------------------------------------------
     def _apply_state(self, s):
         idle = s in ("disconnected", "ready")
@@ -512,6 +642,7 @@ class App:
         self.btn_reprocess.config(state="normal" if idle else "disabled")
         self.chk_process.config(state="normal" if idle else "disabled")
         self.chk_trackz.config(state="normal" if idle else "disabled")
+        self.btn_browse.config(state="normal" if idle else "disabled")
         for e in self.entries:
             e.config(state="normal" if idle else "disabled")
         self.lbl_status.config(text=STATUS_TEXT.get(s, s))
@@ -566,6 +697,7 @@ class App:
         elif kind == "done":
             self._last_stem = ev[1]
             self._refresh_previews(ev[1])
+            self._save_log_file(self.var_basedir.get(), ev[1])  # <-- saves <session>_log.txt
             if self.var_auto3d.get() and self.var_trackz.get():
                 self._open_3d(ev[1])
 
@@ -573,6 +705,11 @@ class App:
         self.log.config(state="normal")
         self.log.insert("end", text)
         self.log.see("end")
+        self.log.config(state="disabled")
+
+    def _clear_log(self):
+        self.log.config(state="normal")
+        self.log.delete("1.0", "end")
         self.log.config(state="disabled")
 
     # ---- button handlers -------------------------------------------------------------
@@ -594,6 +731,7 @@ class App:
         if not name:
             messagebox.showerror("Session name", "Enter a session name (letters, digits, - or _).")
             return
+        self._apply_base_dir(self.var_basedir.get(), name)
         if name != raw.strip():
             print(f"Session name cleaned to '{name}' (only letters, digits, - and _ are used).")
             self.var_name.set(name)
@@ -608,23 +746,30 @@ class App:
             return
         path = os.path.join(rec.SESSION_DIR, f"{name}.csv")
         if os.path.exists(path) and not messagebox.askyesno(
-                "Overwrite?", f"{name}.csv already exists in Session Data.\nOverwrite it?"):
+                "Overwrite?", f"{name}.csv already exists in Tests\\{name}.\nOverwrite it?"):
             return
+        self._clear_log() # clears previous run's log
+        self._apply_run_settings()
         self.ctl.start_recording(name, duration, delay, self.var_process.get(),
                                  self.var_trackz.get())
         self._pending_next = next_name(name)
+        
+       
 
     def _on_stop(self):
         self.ctl.stop_early()
 
     def _on_reprocess(self):
-        name = clean_name(self.var_name.get())
-        if not name:
-            messagebox.showerror("Session name", "Enter the name of a saved session.")
-            return
-        self.ctl.process_existing(name, self.var_trackz.get())
+      name = clean_name(self.var_name.get())
+      if not name:
+          messagebox.showerror("Session name", "Enter the name of a saved session.")
+          return
+      self._apply_base_dir(self.var_basedir.get(), name)
+      self._apply_run_settings()
+      self.ctl.process_existing(name, self.var_trackz.get())
 
     def _open_folder(self, folder):
+        #self._apply_base_dir(self.var_basedir.get())
         try:
             os.makedirs(folder, exist_ok=True)
             if sys.platform.startswith("win"):
@@ -640,11 +785,13 @@ class App:
     def _pick_stem(self):
         """Session name box if it has results, otherwise the last session run."""
         name = clean_name(self.var_name.get())
-        if name and os.path.exists(os.path.join(pos.POSITION_DIR, f"{name}_position.csv")):
+        pos_csv = os.path.join(self._session_dir(name), "Positioning", f"{name}_position.csv")
+        if name and os.path.exists(pos_csv):
             return name
         return self._last_stem or name
 
     def _on_show_plots(self):
+        #self._apply_base_dir(self.var_basedir.get())
         stem = self._pick_stem()
         if not stem:
             messagebox.showerror("Session name", "Enter the name of a processed session.")
@@ -652,6 +799,7 @@ class App:
         self._refresh_previews(stem)
 
     def _on_open_3d(self):
+        #self._apply_base_dir(self.var_basedir.get())
         stem = self._pick_stem()
         if not stem:
             messagebox.showerror("Session name", "Enter the name of a processed session.")
@@ -660,7 +808,7 @@ class App:
 
     def _open_3d(self, stem):
         """Open the interactive 3-D viewer in its own process (this GUI uses Agg)."""
-        csv_path = os.path.join(pos.POSITION_DIR, f"{stem}_position.csv")
+        csv_path = os.path.join(self._session_dir(stem), "Positioning", f"{stem}_position.csv")
         script = os.path.join(HERE, "view_3d.py")
         if not os.path.exists(csv_path):
             messagebox.showerror("3D plot", f"No position file yet:\n{csv_path}\n\n"
@@ -673,11 +821,12 @@ class App:
             subprocess.Popen([sys.executable, script, csv_path], cwd=HERE)
         except Exception as e:  # noqa: BLE001
             messagebox.showerror("3D plot", f"Could not open the 3D viewer:\n{e}")
-
+    
     def _refresh_previews(self, stem):
+        test_root = self._session_dir(stem)
         found = {}
-        for tag, folder in (("Positioning", pos.POSITION_DIR),
-                            ("Orientation", ori.ORIENTATION_DIR)):
+        for tag, folder in (("Positioning", os.path.join(test_root, "Positioning")),
+                            ("Orientation", os.path.join(test_root, "Orientation"))):
             for f in sorted(glob.glob(os.path.join(folder, f"{stem}_*.png"))):
                 found[f"{tag}: {os.path.basename(f)}"] = f
 
@@ -694,12 +843,11 @@ class App:
         self.cmb_preview.config(values=names)
         if not names:
             self.lbl_image.config(image="", text=f"No plots found for '{stem}' in:\n"
-                                  f"{pos.POSITION_DIR}\n{ori.ORIENTATION_DIR}\n\n"
+                                  f"{test_root}\n\n"
                                   "Check the log for 'processing failed' errors.")
         if names:
             self.var_preview.set(names[0])
             self._show_selected_preview()
-        # suggest the next session name once a recording has finished
         nxt = getattr(self, "_pending_next", None)
         if nxt:
             self.var_name.set(nxt)
@@ -726,6 +874,34 @@ class App:
             self.lbl_image.image = img                    # keep a reference
         except Exception as e:  # noqa: BLE001
             self.lbl_image.config(image="", text=f"Could not show preview: {e}")
+
+    def _apply_run_settings(self):
+        hz = float(self.var_odr.get())
+        acc_g = float(self.var_acc_g.get())
+        gyro_dps = int(self.var_gyro_dps.get())
+
+        odr_map = {
+            200.0: rec.GyroBoschOdr._200Hz,
+            400.0: rec.GyroBoschOdr._400Hz,
+            800.0: rec.GyroBoschOdr._800Hz,
+        }
+        gyro_rng_map = {
+            125: rec.GyroBoschRange._125dps,
+            250: rec.GyroBoschRange._250dps,
+            500: rec.GyroBoschRange._500dps,
+            1000: rec.GyroBoschRange._1000dps,
+            2000: rec.GyroBoschRange._2000dps,
+        }
+        rec.ACC_ODR_HZ = hz
+        rec.ACC_RANGE_G = acc_g
+        rec.GYRO_ODR = odr_map[hz]
+        rec.GYRO_RANGE = gyro_rng_map[gyro_dps]
+
+        ori.FS = hz
+        pos.FS = hz
+        pos.ACC_RANGE_G = acc_g
+        pos.IMPACT_G_THRESH = float(self.var_imp_g.get())
+        pos.IMPACT_JERK_THRESH = float(self.var_imp_jerk.get())       
 
     # ---- closing -----------------------------------------------------------------------
     def _on_close(self):

@@ -58,8 +58,9 @@ DEVICES = {
     "right": "D4:12:C5:89:FE:ED",   # board 2
 }
 
+HERE = os.path.dirname(os.path.abspath(__file__))
 OUT_FILE = f"{SESSION_NAME}.csv"     # output CSV filename (from SESSION_NAME)
-SESSION_DIR = r"C:\Users\Frank\OneDrive - University of Waterloo\01 University of Waterloo\01 University of Waterloo [BME]\01 Terms\4A\BME 461 [Capstone]\Code\Bluetooth Connection and Recording\Session Data"
+SESSION_DIR = os.path.join(HERE, "Session Data")
 
 SCAN_TIMEOUT_S = 30.0               # how long to look for the boards first
 ABORT_IF_NOT_SEEN = False           # False = still try to connect even if the scan
@@ -238,12 +239,15 @@ class Board:
         b = self.board
         done = threading.Event()
         self._last_rx = time.time()
+        last_pct = [-1]
 
         def progress(ctx, left, total):
             self._last_rx = time.time()
             if total:
-                pct = 100 * (total - left) / total
-                print(f"[{self.label}] downloading {pct:.0f}% ({total} entries)", end="\r")
+                pct = int(100 * (total - left) / total)
+                if pct != last_pct[0] and (pct % 20 == 0 or pct == 100):
+                    last_pct[0] = pct
+                    print(f"[{self.label}] downloading {pct}% ({total} entries)", flush=True)
             if left == 0:
                 done.set()
 
@@ -382,6 +386,7 @@ class Board:
             libmetawear.mbl_mw_datasignal_subscribe(acc_sig, None, self._acc_cb)
             libmetawear.mbl_mw_datasignal_subscribe(gyro_sig, None, self._gyro_cb)
         self.configured = True
+        print(f"[DEBUG][{self.label}][Config] ACC_ODR={ACC_ODR_HZ:g}Hz, ACC_RANGE=+/-{ACC_RANGE_G:g}g | GYRO_ODR={GYRO_ODR}, GYRO_RANGE={GYRO_RANGE}")
 
     def start(self):
         b = self.board

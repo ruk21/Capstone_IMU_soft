@@ -33,9 +33,10 @@ import numpy as np
 import pandas as pd
 
 # ------------------------------- settings -----------------------------------
-INPUT_FILE = f"{SESSION_NAME}.csv"   # looked up in SESSION_DIR
-SESSION_DIR = r"C:\Users\Frank\OneDrive - University of Waterloo\01 University of Waterloo\01 University of Waterloo [BME]\01 Terms\4A\BME 461 [Capstone]\Code\Bluetooth Connection and Recording\Session Data"
-ORIENTATION_DIR = r"C:\Users\Frank\OneDrive - University of Waterloo\01 University of Waterloo\01 University of Waterloo [BME]\01 Terms\4A\BME 461 [Capstone]\Code\Bluetooth Connection and Recording\Processing Data\Orientation"
+HERE = os.path.dirname(os.path.abspath(__file__))
+INPUT_FILE = f"{SESSION_NAME}.csv"
+SESSION_DIR = os.path.join(HERE, "Session Data")
+ORIENTATION_DIR = os.path.join(HERE, "Processing Data", "Orientation")
 SHOW_PLOTS = True            # open plot windows (PNGs are always saved too)
 FS = 200.0            # output / filter rate, Hz (matches the ODR you recorded at)
 BIAS_WINDOW_S = 1.0   # board must be still this long (found automatically, see below)
@@ -188,6 +189,15 @@ def process(path, show_plots=False):
         q = mahony(acc_i, gyr_rad, 1.0 / FS)
         eul = np.array([euler_deg(qq) for qq in q])
         eul[:, 2] = np.degrees(np.unwrap(np.radians(eul[:, 2])))
+
+        # --- Algorithm / Math Debug Summary ---
+        g_init = acc_i[:int(BIAS_WINDOW_S * FS)].mean(axis=0)
+        g_norm = float(np.linalg.norm(g_init))
+        tilt_deg = float(np.degrees(np.arccos(np.clip(abs(g_init[2]) / max(g_norm, 1e-9), -1.0, 1.0))))
+        print(f"[DEBUG][{dev}][Orientation] Window: start={s0/FS:.2f}s (sample {s0}), duration={t[-1]-t[0]:.2f}s @ {FS:g}Hz")
+        print(f"[DEBUG][{dev}][Orientation] Gyro bias (deg/s): x={bias[0]:+.4f}, y={bias[1]:+.4f}, z={bias[2]:+.4f}")
+        print(f"[DEBUG][{dev}][Orientation] Initial accel g0 (g): [{g_init[0]:+.4f}, {g_init[1]:+.4f}, {g_init[2]:+.4f}] | |g0|={g_norm:.4f}g (err={g_norm-1.0:+.4f}g), tilt={tilt_deg:.2f} deg")
+        print(f"[DEBUG][{dev}][Orientation] Mahony filter: KP={KP}, trust_band=1.0+/-{ACC_TRUST_BAND}g | final rel angle (deg): roll={eul[-1,0]:+.2f}, pitch={eul[-1,1]:+.2f}, yaw={eul[-1,2]:+.2f}")
 
         rows.append(pd.DataFrame({
             "time_s": t - t[0], "device": dev,

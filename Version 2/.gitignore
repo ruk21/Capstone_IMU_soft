@@ -1,0 +1,23 @@
+# Test runs & generated outputs
+Tests/
+Session Data/
+Processing Data/
+*.csv
+*.png
+*_log.txt
+
+# MetaWear SDK cache & local libraries / virtual environments
+.metawear/
+venv/
+.venv/
+env/
+lib/
+site-packages/
+
+# Python bytecode & IDE clutter
+__pycache__/
+*.py[cod]
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
