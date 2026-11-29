@@ -232,8 +232,7 @@ def mahony_bidirectional(acc, gyro_rad, dt, kp=None, trust=None, n_init=None):
     q_fwd = mahony(acc, gyro_rad, dt, kp=kp, trust=trust, n_init=n_init)
 
     # 2. Backward pass (reverse time and negate gyro angular rates)
-    q_bwd_rev = mahony(acc[::-1], -gyro_rad[::-1], dt, kp=kp,
-                       trust=None if trust is None else trust[::-1], n_init=n_init)
+    q_bwd_rev = mahony(acc[::-1], -gyro_rad[::-1], dt, kp=kp, trust=None if trust is None else trust[::-1], n_init=n_init)
     q_bwd_from_end = q_bwd_rev[::-1]
 
     # Align backward pass into the same start-relative reference frame as q_fwd
