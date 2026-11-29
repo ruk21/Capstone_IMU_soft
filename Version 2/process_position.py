@@ -13,12 +13,15 @@ How it works
   1. Orientation (roll/pitch/yaw) from accel+gyro, as in process_orientation.py
   2. Rotate each accel sample into the START frame and subtract gravity
   3. Detect "stationary" moments (gyro ~0 and accel steady)
-  4. Integrate accel -> velocity -> position, forcing velocity to 0 whenever the
+  4. At each stop, measure the gravity that tilt error leaked into the move and
+     remove it (remove_tilt_drift; matters most for slow, multi-second moves)
+  5. Integrate accel -> velocity -> position, forcing velocity to 0 whenever the
      board is stationary (zero-velocity update, ZUPT) and removing the drift
      built up during each movement segment
 
 Coordinate frame
-  Origin (0,0) = where the board starts.  Start it FLAT and still for ~1 s.
+  Origin (0,0) = where the board starts.  Start it FLAT and still for ~2 s
+  after recording begins (at least 0.3 s), and pause ~0.5 s between moves.
   x = direction the board's x-axis pointed at the start
   y = 90 deg counter-clockwise from x, as seen from above
   z = straight UP (opposite to gravity), 0 = the height where the board started
@@ -51,7 +54,7 @@ import numpy as np
 import pandas as pd
 
 from process_orientation import (   # same folder as this script
-    BIAS_WINDOW_S,
+    drop_leftover_start,
     find_still_start,
     FS,
     SESSION_DIR,
@@ -69,14 +72,21 @@ SHOW_PLOTS = True        # open plot windows (PNGs are always saved too)
 TRACK_Z = True          # True: track height (z) too.  False: ignore vertical motion
 
 STILL_WINDOW_S = 0.30    # window used to decide "stationary"
-GYRO_STILL_DPS = 6.0     # mean |gyro| below this  -> candidate stationary
-LIN_STILL_MPS2 = 0.25    # mean |gravity-removed accel| below this (m/s^2) -> stationary
+GYRO_STILL_DPS = 1.0     # mean |gyro| below this  -> candidate stationary
+                         # (measured: ~0.1 dps at rest, 2-20 dps sliding on a table)
+LIN_STILL_MPS2 = 0.08    # mean |gravity-removed accel| below this (m/s^2) -> stationary
+                         # (measured: ~0.02 at rest, 0.17+ while moving)
 PASS1_KP = 0.3           # weak gravity correction for the first (stillness-finding) pass
 STILL_KP = 2.0           # gravity correction strength while stationary (pass 2)
-MOVE_KP = 1.2            # gravity correction while moving (pass 2); must be > 0. Higher
-                         # rejects tilt drift better but shortens real pushes (~5 % at 0.6)
+MOVE_KP = 0.05           # gravity correction while moving (pass 2); keep > 0. Higher
+                         # rejects tilt drift better but treats slow pushes as tilt:
+                         # 0.6 cut 3-s, 15-cm pushes by 30-45 %; 0.05 by a few %
+
 ACC_STD_STILLNESS = 0.15     # The std of acceleration that would inidicate that you are still.  
 
+TILT_FIX = True          # remove gravity leaked by tilt error during each move (see remove_tilt_drift)
+TILT_FIX_REST_S = 0.3    # rest needed after a stop to measure that leak
+TILT_FIX_MAX_DEG = 1.0   # apparent tilt errors above this are not trusted (move left as is)
 ACC_RANGE_G = 16.0          # synced automatically from GUI (2, 4, 8, or 16 g)
 IMPACT_G_THRESH = 3.0       # g (linear accel magnitude threshold for impact)
 IMPACT_JERK_THRESH = 150.0  # g/s (rate of change of linear accel for impact)
@@ -147,6 +157,49 @@ def integrate_with_zupt(a, still, dt):
     return v, p
 
 
+def remove_tilt_drift(a, q, acc_g, g0, basis, still, track_z=True):
+    """
+    Tilt error builds up during a move, so a little gravity leaks into the linear
+    acceleration. Once the board rests after the stop, the leak can be measured:
+    the resting accel, rotated with the orientation the filter had at the stop,
+    should give zero linear accel. That leak is removed from the move, growing
+    linearly from the leak at its start (normally ~0) to the leak at its end.
+
+    integrate_with_zupt only removes a CONSTANT accel error. This one grows during
+    the move, and its position error grows with the cube of the move's duration,
+    so slow multi-second pushes suffer most (0.3 deg over a 5 s push ~ 10 cm).
+    Moves without TILT_FIX_REST_S of rest after them, or with a leak above
+    TILT_FIX_MAX_DEG, are left unchanged.
+    Returns (corrected accel, tilt error in deg at each corrected stop, moves seen).
+    """
+    n = len(a)
+    k = max(1, int(TILT_FIX_REST_S * FS))
+    max_leak = np.radians(TILT_FIX_MAX_DEG) * G                # m/s^2
+
+    def leak(q_i, rest):
+        lin = ((rotate(np.repeat(q_i[None], len(rest), axis=0), rest) - g0) * G) @ basis
+        return lin.mean(axis=0)
+
+    a = a.copy()
+    moving = (~still).astype(int)
+    edges = np.flatnonzero(np.diff(np.concatenate([[0], moving, [0]])))
+    fixed_deg = []
+    for s, e in zip(edges[::2], edges[1::2]):                  # each [s, e) is a moving run
+        if e + k > n or not still[e:e + k].all():
+            continue                                            # no proper rest after the stop
+        end = leak(q[e - 1], acc_g[e:e + k])
+        start = (leak(q[s], acc_g[s - k:s]) if s >= k and still[s - k:s].all()
+                 else np.zeros(3))
+        if max(np.hypot(end[0], end[1]), np.hypot(start[0], start[1])) > max_leak:
+            continue
+        if not track_z:
+            end[2] = start[2] = 0.0
+        ramp = (np.arange(e - s) / (e - s))[:, None]
+        a[s:e] -= start + ramp * (end - start)
+        fixed_deg.append(float(np.degrees(np.hypot(end[0], end[1]) / G)))
+    return a, fixed_deg, len(edges) // 2
+
+
 def main():
     path = sys.argv[1] if len(sys.argv) > 1 else INPUT_FILE
     if not os.path.isabs(path):
@@ -167,6 +220,7 @@ def process(path, show_plots=False):
 
     results, tables = {}, []
     for dev, d in df.groupby("device"):
+        d = drop_leftover_start(d, dev)
         n_a, n_g = int((d.sensor == "acc").sum()), int((d.sensor == "gyro").sum())
         if min(n_a, n_g) < 2 * FS or abs(n_a - n_g) > 0.05 * max(n_a, n_g):
             print(f"[{dev}] SKIPPED: file has {n_a} accel and {n_g} gyro samples. "
@@ -188,10 +242,9 @@ def process(path, show_plots=False):
         acc_g = np.column_stack([np.interp(t, ta, acc[:, k]) for k in range(3)])
         gyr = np.column_stack([np.interp(t, tg, gyro[:, k]) for k in range(3)])
 
-        s0 = find_still_start(acc_g, gyr, dev)         # skip handling before it settles
+        s0, n0 = find_still_start(acc_g, gyr, dev)     # rest period before the first move
         t, acc_g, gyr = t[s0:], acc_g[s0:], gyr[s0:]
 
-        n0 = int(BIAS_WINDOW_S * FS)
         gyr = gyr - gyr[:n0].mean(axis=0)                   # remove gyro bias
         g0 = acc_g[:n0].mean(axis=0)   # gravity as measured at rest at the start
 
@@ -237,8 +290,14 @@ def process(path, show_plots=False):
         # (this produced hundreds of metres of path when stops were not detected).
         # The weak gain still bounds the tilt error without cancelling real pushes.
         kp_t = np.where(still, STILL_KP, MOVE_KP)
-        q_rel = mahony(acc_g, np.radians(gyr), dt, kp=kp_t)
+        q_rel = mahony(acc_g, np.radians(gyr), dt, kp=kp_t, n_init=n0)
         a_plane = plane_accel(q_rel)
+        if TILT_FIX:
+            a_plane, tilt_deg, n_moves = remove_tilt_drift(
+                a_plane, q_rel, acc_g, g0, basis, still, track_z=TRACK_Z)
+            print(f"[DEBUG][{dev}][Position] Tilt-drift fix: {len(tilt_deg)}/{n_moves} moves "
+                  f"corrected | tilt error at each stop (deg): "
+                  f"{', '.join(f'{x:.2f}' for x in tilt_deg) or 'none'}")
         v, p = integrate_with_zupt(a_plane, still, dt)
 
         # --- Algorithm / Math Debug Summary ---
@@ -254,6 +313,7 @@ def process(path, show_plots=False):
 
         quality_warnings(dev, acc_g, gyr, still, v)
         # --- Dual-Method Impact / Initial Contact Detection (+/- 10 ms window) ---
+        tt = t - t[0]                                       # time axis, also used by _report_impact
         a_mag_g = np.linalg.norm(a_plane, axis=1) / G
         jerk_gs = np.abs(np.gradient(a_mag_g, dt))
         win_10ms = max(1, int(round(0.010 * FS)))
@@ -277,8 +337,7 @@ def process(path, show_plots=False):
 
         _report_impact(a_mag_g > IMPACT_G_THRESH, "Accel", a_mag_g, "g")
         _report_impact(jerk_gs > IMPACT_JERK_THRESH, "Jerk", jerk_gs, "g/s")
-        
-        tt = t - t[0]
+
         path_len = float(np.sum(np.linalg.norm(np.diff(p, axis=0), axis=1)))
         zinfo = (f", height {p[:, 2].min():+.2f} to {p[:, 2].max():+.2f} m, "
                  f"end z {p[-1, 2]:+.2f} m") if TRACK_Z else ""
