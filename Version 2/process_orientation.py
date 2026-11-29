@@ -144,6 +144,40 @@ def mahony(acc, gyro_rad, dt, kp=None, trust=None):
         out[i] = qmul(qconj(q0), q)   # orientation relative to the start pose
     return out
 
+def slerp(q1, q2, u):
+    """Spherical linear interpolation between unit quaternions q1 and q2 (shape (N, 4))."""
+    dot = np.sum(q1 * q2, axis=1, keepdims=True)
+    q2 = np.where(dot < 0.0, -q2, q2)                   # take shortest path
+    dot = np.clip(np.abs(dot), 0.0, 1.0)
+
+    theta = np.arccos(dot)
+    sin_theta = np.sin(theta)
+    near_zero = sin_theta < 1e-6
+
+    w1 = np.where(near_zero, 1.0 - u, np.sin((1.0 - u) * theta) / np.where(near_zero, 1.0, sin_theta))
+    w2 = np.where(near_zero, u, np.sin(u * theta) / np.where(near_zero, 1.0, sin_theta))
+    out = w1 * q1 + w2 * q2
+    return out / np.linalg.norm(out, axis=1, keepdims=True)
+
+
+def mahony_bidirectional(acc, gyro_rad, dt, kp=None, trust=None):
+    """Run Mahony forward and backward in time, then SLERP-blend to cancel turn drift."""
+    n = len(acc)
+    # 1. Forward pass (relative to start pose)
+    q_fwd = mahony(acc, gyro_rad, dt, kp=kp, trust=trust)
+
+    # 2. Backward pass (reverse time and negate gyro angular rates)
+    q_bwd_rev = mahony(acc[::-1], -gyro_rad[::-1], dt, kp=kp,
+                       trust=None if trust is None else trust[::-1])
+    q_bwd_from_end = q_bwd_rev[::-1]
+
+    # Align backward pass into the same start-relative reference frame as q_fwd
+    q_bwd = np.array([qmul(q_fwd[-1], qq) for qq in q_bwd_from_end])
+
+    # 3. Blend smoothly from 100% forward at t=0 to 100% backward at t=T
+    u = np.linspace(0.0, 1.0, n)[:, None]
+    return slerp(q_fwd, q_bwd, u)
+
 
 def main():
     path = sys.argv[1] if len(sys.argv) > 1 else INPUT_FILE
@@ -186,7 +220,8 @@ def process(path, show_plots=False):
         print(f"[{dev}] gyro bias removed (deg/s): {np.round(bias, 3)}")
         gyr_rad = np.radians(gyr_i - bias)
 
-        q = mahony(acc_i, gyr_rad, 1.0 / FS)
+        #q = mahony(acc_i, gyr_rad, 1.0 / FS)
+        q = mahony_bidirectional(acc_i, gyr_rad, 1.0 / FS) # testing bidirectional
         eul = np.array([euler_deg(qq) for qq in q])
         eul[:, 2] = np.degrees(np.unwrap(np.radians(eul[:, 2])))
 

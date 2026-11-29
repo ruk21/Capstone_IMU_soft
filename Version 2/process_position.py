@@ -56,6 +56,7 @@ from process_orientation import (   # same folder as this script
     FS,
     SESSION_DIR,
     mahony,
+    mahony_bidirectional,
     uniform_series,
 )
 
@@ -72,8 +73,10 @@ GYRO_STILL_DPS = 6.0     # mean |gyro| below this  -> candidate stationary
 LIN_STILL_MPS2 = 0.25    # mean |gravity-removed accel| below this (m/s^2) -> stationary
 PASS1_KP = 0.3           # weak gravity correction for the first (stillness-finding) pass
 STILL_KP = 2.0           # gravity correction strength while stationary (pass 2)
-MOVE_KP = 0.6            # gravity correction while moving (pass 2); must be > 0. Higher
+MOVE_KP = 1.2            # gravity correction while moving (pass 2); must be > 0. Higher
                          # rejects tilt drift better but shortens real pushes (~5 % at 0.6)
+ACC_STD_STILLNESS = 0.15     # The std of acceleration that would inidicate that you are still.  
+
 ACC_RANGE_G = 16.0          # synced automatically from GUI (2, 4, 8, or 16 g)
 IMPACT_G_THRESH = 3.0       # g (linear accel magnitude threshold for impact)
 IMPACT_JERK_THRESH = 150.0  # g/s (rate of change of linear accel for impact)
@@ -92,13 +95,13 @@ def rotate(q, v):
     return np.einsum("nij,nj->ni", r, v)
 
 
-def detect_still(lin_mps2, gyro_dps):
-    """Stationary = little rotation AND little gravity-removed acceleration."""
+def detect_still(acc_g, gyro_dps):
+    """Stationary = little rotation AND steady (low-variance) acceleration."""
     n = max(3, int(STILL_WINDOW_S * FS))
     gmag = pd.Series(np.linalg.norm(gyro_dps, axis=1))
-    lmag = pd.Series(np.linalg.norm(lin_mps2, axis=1))
+    astd = pd.DataFrame(acc_g).rolling(n, center=True, min_periods=1).std().max(axis=1) * G
     g_ok = gmag.rolling(n, center=True, min_periods=1).mean() < GYRO_STILL_DPS
-    l_ok = lmag.rolling(n, center=True, min_periods=1).mean() < LIN_STILL_MPS2
+    l_ok = astd < ACC_STD_STILLNESS
     return (g_ok & l_ok).to_numpy().copy()
 
 
@@ -203,6 +206,16 @@ def process(path, show_plots=False):
         def plane_accel(q, flat=False):
             lin = (rotate(q, acc_g) - g0) * G               # linear accel, m/s^2
             a = lin @ basis                                 # (x, y, vertical)
+
+            # Reject centripetal / tilt-leakage micro-accel during pure rotations
+            g_mag = np.linalg.norm(gyr, axis=1)
+            a_mag = np.linalg.norm(a[:, :2], axis=1)
+            pure_spin = (g_mag > 20.0) & (a_mag < 0.65)
+            a[pure_spin] = 0.0
+
+            # Suppress tiny sub-threshold sensor noise floor (< 0.08 m/s^2)
+            a[np.abs(a) < 0.08] = 0.0
+
             if flat or not TRACK_Z:
                 a[:, 2] = 0.0
             return a
@@ -210,8 +223,12 @@ def process(path, show_plots=False):
         # Pass 1: gentle orientation estimate -> find the stationary moments.
         # Vertical accel is ignored here (flat=True): tilt error leaks gravity into
         # z, which would stop the board from ever being judged "still".
-        q1 = mahony(acc_g, np.radians(gyr), dt, kp=PASS1_KP)
-        still = detect_still(plane_accel(q1, flat=True), gyr)
+        #q1 = mahony(acc_g, np.radians(gyr), dt, kp=PASS1_KP)
+        '''Test bidirectional'''
+        # Pass 1: symmetric forward-backward orientation to cleanly isolate gravity for ZUPT
+        #q1 = mahony_bidirectional(acc_g, np.radians(gyr), dt, kp=PASS1_KP)
+        # With the std approach q1 is no longer needed
+        still = detect_still(acc_g, gyr)
         still[:n0] = True                                   # start is stationary by definition
 
         # Pass 2: strong gravity correction while stationary, weak (but never zero)
