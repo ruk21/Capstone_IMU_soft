@@ -12,7 +12,8 @@ Reads from SESSION_DIR and writes to ORIENTATION_DIR (both set below):
                     per signal type (e.g. session1_left_acc.png)
 
 All angles are RELATIVE TO THE POSE AT THE START of the recording, so keep the
-board still for the first ~1 s (also used to estimate gyro bias).
+board still for ~2 s after recording starts (at least 0.3 s). That rest period
+is also used to estimate gyro bias.
 
 Limits (inherent to a 6-axis IMU, no magnetometer):
   * roll & pitch are drift-free (gravity corrects them)
@@ -39,9 +40,12 @@ SESSION_DIR = os.path.join(HERE, "Session Data")
 ORIENTATION_DIR = os.path.join(HERE, "Processing Data", "Orientation")
 SHOW_PLOTS = True            # open plot windows (PNGs are always saved too)
 FS = 200.0            # output / filter rate, Hz (matches the ODR you recorded at)
-BIAS_WINDOW_S = 1.0   # board must be still this long (found automatically, see below)
+BIAS_WINDOW_S = 1.0   # longest rest period used for gyro bias / gravity (see find_still_start)
+MIN_STILL_S = 0.3     # shortest rest period accepted when the board is still at recording start
 REST_GYRO_STD_DPS = 1.0   # "at rest" = gyro noise (std) below this ...
-REST_ACC_STD_G = 0.02     # ... and accel noise (std) below this, over BIAS_WINDOW_S
+REST_ACC_STD_G = 0.02     # ... and accel noise (std) below this
+LEFTOVER_GAP_S = 1.0  # a time jump this long within the first second of samples marks
+                      # samples left over from the previous recording (see drop_leftover_start)
 KP = 2.0              # accel correction strength (higher = trusts gravity more)
 ACC_TRUST_BAND = 0.2  # only correct with accel when |a| is within 1 g +/- this
 # -----------------------------------------------------------------------------
@@ -86,28 +90,84 @@ def quat_from_up(a):
 
 def find_still_start(acc_g, gyr_dps, label=""):
     """
-    Index where the board first sits still for BIAS_WINDOW_S. Anything before
-    that (picking the board up, placing it down, pressing start) is ignored, so
-    gyro bias and the gravity reference are measured while genuinely at rest.
+    Find the rest period used for the gyro bias, the gravity reference and the
+    filter's starting pose. Returns (s0, n_still): the index where that period
+    starts and how many samples of it to use (at most BIAS_WINDOW_S).
+
+    * Board still when recording starts (normal case): the stillness before the
+      first movement is used, even if it lasts only MIN_STILL_S. Nothing is
+      thrown away, so a push that begins soon after recording starts is kept.
+    * Board moving when recording starts (still being placed): the first full
+      BIAS_WINDOW_S of stillness is used and everything before it is ignored.
+
     Uses the noise (std) rather than the level, so a constant gyro bias does not
     stop a still board from being recognised.
     """
-    n = max(5, int(BIAS_WINDOW_S * FS))
-    gs = pd.DataFrame(gyr_dps).rolling(n).std().max(axis=1)
-    as_ = pd.DataFrame(acc_g).rolling(n).std().max(axis=1)
-    ok = ((gs < REST_GYRO_STD_DPS) & (as_ < REST_ACC_STD_G)).to_numpy()
-    hits = np.flatnonzero(ok)
+    n_full = max(5, int(BIAS_WINDOW_S * FS))
+    n_min = max(5, min(n_full, int(MIN_STILL_S * FS)))
+    margin = int(0.05 * FS)          # keep clear of the first, gentle part of a move
+
+    def quiet(n):
+        # quiet[i] is True when samples i-n+1 .. i are all at rest
+        gs = pd.DataFrame(gyr_dps).rolling(n).std().max(axis=1)
+        as_ = pd.DataFrame(acc_g).rolling(n).std().max(axis=1)
+        return ((gs < REST_GYRO_STD_DPS) & (as_ < REST_ACC_STD_G)).to_numpy()
+
+    ok = quiet(n_min)
+    if len(ok) >= n_min and ok[n_min - 1]:
+        # Still from the start: use the stillness up to the first movement
+        moved = np.flatnonzero(~ok[n_min - 1:])
+        run_len = len(ok) if len(moved) == 0 else n_min - 1 + int(moved[0])
+        if run_len >= n_full + margin:
+            return 0, n_full
+        n_still = max(5, min(n_full, run_len - margin))
+        print(f"[{label}] WARNING: the board was still for only {n_still / FS:.2f} s "
+              f"before it first moved (best: {BIAS_WINDOW_S:.1f} s or more). Using that "
+              f"for gyro bias and gravity; hold the board still for ~2 s after "
+              f"recording starts.")
+        return 0, n_still
+
+    hits = np.flatnonzero(quiet(n_full))
     if len(hits) == 0:
         print(f"[{label}] WARNING: the board never sat still for {BIAS_WINDOW_S:.1f} s - "
               f"gyro bias and gravity are being guessed from the first second, so "
               f"orientation/position will be unreliable. Hold the board still for "
-              f"~1 s at the start of each recording.")
-        return 0
-    s0 = int(hits[0]) - n + 1
+              f"~2 s at the start of each recording.")
+        return 0, n_full
+    s0 = int(hits[0]) - n_full + 1
     if s0 > 0:
-        print(f"[{label}] board first sat still at {s0 / FS:.1f} s into the recording; "
-              f"ignoring the {s0 / FS:.1f} s before that")
-    return s0
+        print(f"[{label}] WARNING: the board was moving when recording started. It "
+              f"first sat still at {s0 / FS:.1f} s, so the first {s0 / FS:.1f} s are "
+              f"ignored and any movement in them is lost. Hold the board still for "
+              f"~2 s after recording starts.")
+    return s0, n_full
+
+
+def drop_leftover_start(d, label=""):
+    """
+    On-board logging can return a few samples from the END of the previous
+    recording at the start of this file, followed by a long jump in time. Those
+    samples would stretch the time axis (uniform_series spreads samples evenly
+    between the first and last timestamp), so they are removed. Only a jump
+    within the first second of samples counts; files without one are returned
+    unchanged.
+    """
+    parts, dropped, jump = [], 0, 0.0
+    for _, s in d.groupby("sensor", sort=False):
+        steps = np.diff(s.host_time_s.to_numpy()[: int(FS) + 1])
+        gaps = np.flatnonzero(steps > LEFTOVER_GAP_S)
+        if len(gaps):
+            cut = int(gaps[-1]) + 1
+            dropped += cut
+            jump = max(jump, float(steps[gaps[-1]]))
+            s = s.iloc[cut:]
+        parts.append(s)
+    if not dropped:
+        return d
+    print(f"[{label}] WARNING: removed {dropped} samples at the start of the file that "
+          f"were left over from the previous recording (followed by a {jump:.0f} s jump "
+          f"in time). Reconnect the board before recording again.")
+    return pd.concat(parts)
 
 
 def uniform_series(df):
@@ -122,12 +182,17 @@ def uniform_series(df):
     return t, df[["x", "y", "z"]].to_numpy()
 
 
-def mahony(acc, gyro_rad, dt, kp=None, trust=None):
-    """kp may be a single gain or one gain per sample (array of length n)."""
+def mahony(acc, gyro_rad, dt, kp=None, trust=None, n_init=None):
+    """
+    kp may be a single gain or one gain per sample (array of length n).
+    n_init: number of samples at the start, at rest, used for the starting pose
+    (default: the first second). Pass the n_still from find_still_start.
+    """
     n = len(acc)
     kp = KP if kp is None else kp
     per_sample_kp = np.ndim(kp) > 0
-    q = quat_from_up(acc[: int(FS)].mean(axis=0))
+    n_init = int(FS) if n_init is None else max(1, int(n_init))
+    q = quat_from_up(acc[:n_init].mean(axis=0))
     q0 = q.copy()
     out = np.zeros((n, 4))
     for i in range(n):
@@ -165,6 +230,7 @@ def process(path, show_plots=False):
 
     rows, fig_data = [], {}
     for dev, d in df.groupby("device"):
+        d = drop_leftover_start(d, dev)
         n_a, n_g = int((d.sensor == "acc").sum()), int((d.sensor == "gyro").sum())
         if min(n_a, n_g) < 2 * FS or abs(n_a - n_g) > 0.05 * max(n_a, n_g):
             print(f"[{dev}] SKIPPED: file has {n_a} accel and {n_g} gyro samples. "
@@ -178,23 +244,22 @@ def process(path, show_plots=False):
         acc_i = np.column_stack([np.interp(t, ta, acc[:, k]) for k in range(3)])
         gyr_i = np.column_stack([np.interp(t, tg, gyro[:, k]) for k in range(3)])
 
-        s0 = find_still_start(acc_i, gyr_i, dev)
+        s0, n0 = find_still_start(acc_i, gyr_i, dev)   # rest period before the first move
         t, acc_i, gyr_i = t[s0:], acc_i[s0:], gyr_i[s0:]
 
-        still = t < t[0] + BIAS_WINDOW_S
-        bias = gyr_i[still].mean(axis=0)
+        bias = gyr_i[:n0].mean(axis=0)
         print(f"[{dev}] gyro bias removed (deg/s): {np.round(bias, 3)}")
         gyr_rad = np.radians(gyr_i - bias)
 
-        q = mahony(acc_i, gyr_rad, 1.0 / FS)
+        q = mahony(acc_i, gyr_rad, 1.0 / FS, n_init=n0)
         eul = np.array([euler_deg(qq) for qq in q])
         eul[:, 2] = np.degrees(np.unwrap(np.radians(eul[:, 2])))
 
         # --- Algorithm / Math Debug Summary ---
-        g_init = acc_i[:int(BIAS_WINDOW_S * FS)].mean(axis=0)
+        g_init = acc_i[:n0].mean(axis=0)
         g_norm = float(np.linalg.norm(g_init))
         tilt_deg = float(np.degrees(np.arccos(np.clip(abs(g_init[2]) / max(g_norm, 1e-9), -1.0, 1.0))))
-        print(f"[DEBUG][{dev}][Orientation] Window: start={s0/FS:.2f}s (sample {s0}), duration={t[-1]-t[0]:.2f}s @ {FS:g}Hz")
+        print(f"[DEBUG][{dev}][Orientation] Window: start={s0/FS:.2f}s (sample {s0}), duration={t[-1]-t[0]:.2f}s @ {FS:g}Hz, rest period used={n0/FS:.2f}s")
         print(f"[DEBUG][{dev}][Orientation] Gyro bias (deg/s): x={bias[0]:+.4f}, y={bias[1]:+.4f}, z={bias[2]:+.4f}")
         print(f"[DEBUG][{dev}][Orientation] Initial accel g0 (g): [{g_init[0]:+.4f}, {g_init[1]:+.4f}, {g_init[2]:+.4f}] | |g0|={g_norm:.4f}g (err={g_norm-1.0:+.4f}g), tilt={tilt_deg:.2f} deg")
         print(f"[DEBUG][{dev}][Orientation] Mahony filter: KP={KP}, trust_band=1.0+/-{ACC_TRUST_BAND}g | final rel angle (deg): roll={eul[-1,0]:+.2f}, pitch={eul[-1,1]:+.2f}, yaw={eul[-1,2]:+.2f}")

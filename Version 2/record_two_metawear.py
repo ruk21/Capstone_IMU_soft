@@ -179,6 +179,7 @@ class Board:
         self.gyro_kind = None
         self._acc_logger = None
         self._gyro_logger = None
+        self._t_rec = None          # perf_counter() when sampling started
         self._last_rx = time.time()
         self.n_acc = 0
         self.n_gyro = 0
@@ -234,8 +235,11 @@ class Board:
             raise RuntimeError(f"[{self.label}] board did not create a data logger")
         return out["p"]
 
-    def _download(self):
-        """Pull the logged entries off the board; they flow into _on_acc/_on_gyro."""
+    def _download(self, rec_s=None):
+        """
+        Pull the logged entries off the board; they flow into _on_acc/_on_gyro.
+        rec_s: how long the board was recording, used to spot a cut-off log.
+        """
         b = self.board
         done = threading.Event()
         self._last_rx = time.time()
@@ -281,6 +285,13 @@ class Board:
         if n_a == 0 or n_g == 0 or abs(n_a - n_g) > 0.02 * max(n_a, n_g):
             print(f"[{self.label}] WARNING: acc and gyro sample counts differ or one is "
                   f"missing - this recording is incomplete. Do not use it for processing.")
+        if rec_s:
+            got_s = n_a / ACC_ODR_HZ
+            if rec_s - got_s > max(1.0, 0.1 * rec_s):
+                print(f"[{self.label}] WARNING: only {got_s:.1f} s of data came back from a "
+                      f"{rec_s:.1f} s recording. The board's log memory is probably full "
+                      f"(it seems to be erased only when the board connects). Disconnect "
+                      f"and reconnect the board, then record again.")
 
     def _remove_loggers(self):
         for name in ("_acc_logger", "_gyro_logger"):
@@ -397,11 +408,13 @@ class Board:
         libmetawear.mbl_mw_acc_start(b)
         self._gyro("start")(b)
         self.started = True
+        self._t_rec = time.perf_counter()
 
     def stop(self):
         b = self.board
         try:
             if self.started:
+                rec_s = time.perf_counter() - self._t_rec if self._t_rec else None
                 libmetawear.mbl_mw_acc_stop(b)
                 self._gyro("stop")(b)
                 libmetawear.mbl_mw_acc_disable_acceleration_sampling(b)
@@ -414,7 +427,7 @@ class Board:
                         # partial last page to flash or it is not downloaded
                         libmetawear.mbl_mw_logging_flush_page(b)
                         sleep(1.0)
-                    self._download()
+                    self._download(rec_s)
         finally:
             self.started = False
             if self.configured:
