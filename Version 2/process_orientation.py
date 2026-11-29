@@ -225,15 +225,15 @@ def slerp(q1, q2, u):
     return out / np.linalg.norm(out, axis=1, keepdims=True)
 
 
-def mahony_bidirectional(acc, gyro_rad, dt, kp=None, trust=None):
+def mahony_bidirectional(acc, gyro_rad, dt, kp=None, trust=None, n_init=None):
     """Run Mahony forward and backward in time, then SLERP-blend to cancel turn drift."""
     n = len(acc)
     # 1. Forward pass (relative to start pose)
-    q_fwd = mahony(acc, gyro_rad, dt, kp=kp, trust=trust)
+    q_fwd = mahony(acc, gyro_rad, dt, kp=kp, trust=trust, n_init=n_init)
 
     # 2. Backward pass (reverse time and negate gyro angular rates)
     q_bwd_rev = mahony(acc[::-1], -gyro_rad[::-1], dt, kp=kp,
-                       trust=None if trust is None else trust[::-1])
+                       trust=None if trust is None else trust[::-1], n_init=n_init)
     q_bwd_from_end = q_bwd_rev[::-1]
 
     # Align backward pass into the same start-relative reference frame as q_fwd
@@ -285,7 +285,9 @@ def process(path, show_plots=False):
         print(f"[{dev}] gyro bias removed (deg/s): {np.round(bias, 3)}")
         gyr_rad = np.radians(gyr_i - bias)
 
-        q = mahony(acc_i, gyr_rad, 1.0 / FS, n_init=n0)
+        #q = mahony(acc_i, gyr_rad, 1.0 / FS, n_init=n0)
+        q = mahony_bidirectional(acc_i, gyr_rad, 1.0 / FS, n_init=n0)
+        
         eul = np.array([euler_deg(qq) for qq in q])
         eul[:, 2] = np.degrees(np.unwrap(np.radians(eul[:, 2])))
 
