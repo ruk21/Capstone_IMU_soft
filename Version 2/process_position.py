@@ -84,6 +84,15 @@ MOVE_KP = 0.05           # gravity correction while moving (pass 2); keep > 0. H
 
 ACC_STD_STILLNESS = 0.15     # The std of acceleration that would inidicate that you are still.  
 
+# Worn on the body (e.g. on the knee): set from the GUI checkbox. A person standing
+# still keeps swaying a little, so the table-top stop rule above (1 deg/s) never
+# fires. Measured on 1D_calibration_walk (29 Nov 2026): standing 0.2-5 deg/s and
+# accel std 0.02-0.2 m/s^2; stepping 17-75 deg/s and 0.3-5.7 m/s^2.
+BODY_WORN = False
+BODY_GYRO_STILL_DPS = 8.0    # mean |gyro| below this -> candidate stationary
+BODY_ACC_STD_STILLNESS = 0.8 # accel std (m/s^2) below this -> stationary
+BODY_MIN_STILL_S = 0.3       # shorter "stops" are ignored (brief lulls mid-step)
+
 TILT_FIX = True          # remove gravity leaked by tilt error during each move (see remove_tilt_drift)
 TILT_FIX_REST_S = 0.3    # rest needed after a stop to measure that leak
 TILT_FIX_MAX_DEG = 1.0   # apparent tilt errors above this are not trusted (move left as is)
@@ -105,14 +114,28 @@ def rotate(q, v):
     return np.einsum("nij,nj->ni", r, v)
 
 
+def still_rule():
+    """(gyro dps, accel std m/s^2, minimum stop s, label) for the current mode."""
+    if BODY_WORN:
+        return BODY_GYRO_STILL_DPS, BODY_ACC_STD_STILLNESS, BODY_MIN_STILL_S, "worn on body"
+    return GYRO_STILL_DPS, ACC_STD_STILLNESS, 0.0, "table-top"
+
+
 def detect_still(acc_g, gyro_dps):
     """Stationary = little rotation AND steady (low-variance) acceleration."""
+    gyro_th, std_th, min_s, _ = still_rule()
     n = max(3, int(STILL_WINDOW_S * FS))
     gmag = pd.Series(np.linalg.norm(gyro_dps, axis=1))
     astd = pd.DataFrame(acc_g).rolling(n, center=True, min_periods=1).std().max(axis=1) * G
-    g_ok = gmag.rolling(n, center=True, min_periods=1).mean() < GYRO_STILL_DPS
-    l_ok = astd < ACC_STD_STILLNESS
-    return (g_ok & l_ok).to_numpy().copy()
+    g_ok = gmag.rolling(n, center=True, min_periods=1).mean() < gyro_th
+    l_ok = astd < std_th
+    still = (g_ok & l_ok).to_numpy().copy()
+    if min_s > 0:                                   # drop brief lulls in the middle of a step
+        edges = np.flatnonzero(np.diff(np.concatenate([[0], still.astype(int), [0]])))
+        for s, e in zip(edges[::2], edges[1::2]):
+            if e - s < int(min_s * FS):
+                still[s:e] = False
+    return still
 
 
 def quality_warnings(dev, acc_g, gyr, still, v):
@@ -259,16 +282,10 @@ def process(path, show_plots=False):
         def plane_accel(q, flat=False):
             lin = (rotate(q, acc_g) - g0) * G               # linear accel, m/s^2
             a = lin @ basis                                 # (x, y, vertical)
-
-            # Reject centripetal / tilt-leakage micro-accel during pure rotations
-            g_mag = np.linalg.norm(gyr, axis=1)
-            a_mag = np.linalg.norm(a[:, :2], axis=1)
-            pure_spin = (g_mag > 20.0) & (a_mag < 0.65)
-            a[pure_spin] = 0.0
-
-            # Suppress tiny sub-threshold sensor noise floor (< 0.08 m/s^2)
-            a[np.abs(a) < 0.08] = 0.0
-
+            # Don't zero "small" or "spinning" samples here. Slow pushes are only
+            # 0.1-0.3 m/s^2, and the board really moves while it turns (it twists
+            # 20-90 deg/s while sliding; on the knee rig it swings on an arc).
+            # Zeroing them cut slow_2 from 16.3 to 12.5 cm (tested 29 Nov 2026).
             if flat or not TRACK_Z:
                 a[:, 2] = 0.0
             return a
@@ -306,7 +323,9 @@ def process(path, show_plots=False):
         a_moving = a_plane[~still] if (~still).any() else np.zeros((1, 3))
         print(f"[DEBUG][{dev}][Position] g0 baseline (g): [{g0[0]:+.4f}, {g0[1]:+.4f}, {g0[2]:+.4f}] | |g0|={g0_norm:.4f}g (scale err={(g0_norm-1.0)*G:+.4f} m/s^2)")
         print(f"[DEBUG][{dev}][Position] World 'up' unit vec: [{up[0]:+.4f}, {up[1]:+.4f}, {up[2]:+.4f}] | TRACK_Z={TRACK_Z}")
-        print(f"[DEBUG][{dev}][Position] ZUPT thresholds: gyro<{GYRO_STILL_DPS} dps, |a_lin|<{LIN_STILL_MPS2} m/s^2, win={STILL_WINDOW_S}s -> still={still.mean()*100:.1f}% ({still.sum()}/{len(still)} samples)")
+        gth, sth, min_s, mode = still_rule()
+        print(f"[DEBUG][{dev}][Position] ZUPT thresholds ({mode}): gyro<{gth:g} dps, accel std<{sth:g} m/s^2, "
+              f"win={STILL_WINDOW_S}s, min stop={min_s:g}s -> still={still.mean()*100:.1f}% ({still.sum()}/{len(still)} samples)")
         print(f"[DEBUG][{dev}][Position] Mahony gains: PASS1_KP={PASS1_KP}, STILL_KP={STILL_KP}, MOVE_KP={MOVE_KP}")
         print(f"[DEBUG][{dev}][Position] Linear accel (gravity removed, m/s^2): overall_max={lin_raw_max:.3f}, moving_peak=[x:{np.abs(a_moving[:,0]).max():.3f}, y:{np.abs(a_moving[:,1]).max():.3f}, z:{np.abs(a_moving[:,2]).max():.3f}]")
         print(f"[DEBUG][{dev}][Position] Integrated displacement (m): end=({p[-1,0]:+.3f}, {p[-1,1]:+.3f}, {p[-1,2]:+.3f}) | z_range=[{p[:,2].min():+.3f}, {p[:,2].max():+.3f}]")

@@ -7,9 +7,20 @@ Usage:   python process_orientation.py                (uses SESSION_NAME)
          python process_orientation.py other.csv
 
 Reads from SESSION_DIR and writes to ORIENTATION_DIR (both set below):
-  <session>_orientation.csv   time_s, device, qw,qx,qy,qz, roll_deg, pitch_deg, yaw_deg
+  <session>_orientation.csv   time_s, device, qw,qx,qy,qz, roll_deg, pitch_deg, yaw_deg,
+                              rot_x_deg, rot_y_deg, rot_z_deg, euler_ok
   <session>_<board>_acc.png / _gyro.png / _orientation.png   one figure per board
                     per signal type (e.g. session1_left_acc.png)
+
+Two ways of describing the same orientation:
+  * rot_x/y/z_deg  turn about the board's own x, y, z axes since the start (see
+                   board_axis_turns). No blind spot: a turn about any one axis shows
+                   on that axis only, at any angle up to a full turn.
+  * roll/pitch/yaw three turns applied in order (yaw, then pitch, then roll). Familiar,
+                   but near +/-90 deg of pitch roll and yaw stop meaning anything
+                   (gimbal lock), and past 90 deg pitch counts back down while roll
+                   and yaw jump by 180. Those samples get euler_ok = 0, a WARNING
+                   in the log, and red shading in the plot (see euler_angles).
 
 All angles are RELATIVE TO THE POSE AT THE START of the recording, so keep the
 board still for ~2 s after recording starts (at least 0.3 s). That rest period
@@ -48,6 +59,7 @@ LEFTOVER_GAP_S = 1.0  # a time jump this long within the first second of samples
                       # samples left over from the previous recording (see drop_leftover_start)
 KP = 2.0              # accel correction strength (higher = trusts gravity more)
 ACC_TRUST_BAND = 0.2  # only correct with accel when |a| is within 1 g +/- this
+EULER_WARN_DEG = 70.0 # |pitch| above this: roll & yaw are unreliable (gimbal lock)
 # -----------------------------------------------------------------------------
 
 
@@ -72,6 +84,82 @@ def euler_deg(q):
     pitch = np.arcsin(np.clip(2*(w*y - z*x), -1, 1))
     yaw = np.arctan2(2*(w*z + x*y), 1 - 2*(y*y + z*z))
     return np.degrees([roll, pitch, yaw])
+
+
+def board_axis_turns(q):
+    """
+    Degrees turned about the board's own x, y and z axes since the start, one row
+    per sample. q (n, 4: w, x, y, z) is relative to the start pose, so each row is
+    one single turn about one axis; this splits that turn into its x, y and z
+    parts (a rotation vector). There is no order of turns and no blind spot at
+    90 deg: a turn about any one axis shows on that axis only. Valid up to one
+    full turn (360 deg). When the board turns a lot about two axes in sequence,
+    the parts describe the single equivalent turn, not the two separate turns.
+    """
+    q = np.array(q, dtype=float)
+    if q[0, 0] < 0:
+        q = -q
+    # q and -q are the same orientation; keep the sign continuous over time
+    same_side = np.einsum("ij,ij->i", q[1:], q[:-1]) >= 0
+    q *= np.cumprod(np.concatenate([[1.0], np.where(same_side, 1.0, -1.0)]))[:, None]
+    s = np.linalg.norm(q[:, 1:], axis=1)
+    ang = 2.0 * np.arctan2(s, q[:, 0])                      # total turn, 0 .. 2*pi
+    scale = np.where(s > 1e-9, ang / np.maximum(s, 1e-12), 2.0)
+    return np.degrees(q[:, 1:] * scale[:, None])
+
+
+def spans(mask):
+    """[start, end) index pairs of the True runs in a boolean array."""
+    edges = np.flatnonzero(np.diff(np.concatenate([[0], np.asarray(mask, int), [0]])))
+    return list(zip(edges[::2], edges[1::2]))
+
+
+def euler_angles(q, t, label=""):
+    """
+    roll, pitch, yaw (deg) for each row of q, plus a mask of samples where they
+    should not be trusted. Prints a WARNING with the time spans.
+
+    Untrustworthy when:
+      * |pitch| > EULER_WARN_DEG: the yaw and roll turns are then about almost the
+        same direction, so how the motion is split between them is arbitrary
+        (gimbal lock) and both can be far off.
+      * roll and yaw both beyond +/-90 deg: the board has most likely tipped past
+        90 deg of pitch. Pitch is only reported between -90 and +90, so it then
+        counts back down while roll and yaw jump by 180 - the same position,
+        described the other way round.
+    Roll and yaw are unwrapped (they can pass +/-180, e.g. a board spinning on the
+    table), but only across trustworthy samples, so a bend past 90 deg and back
+    doesn't leave them at +/-360.
+    """
+    raw = np.array([euler_deg(qq) for qq in q])
+    near_lock = np.abs(raw[:, 1]) > EULER_WARN_DEG
+    folded = (np.abs(raw[:, 0]) > 90.0) & (np.abs(raw[:, 2]) > 90.0)
+    bad = near_lock | folded
+
+    eul = raw.copy()
+    offset = np.zeros(3)
+    for i in range(1, len(raw)):
+        if not (bad[i] or bad[i - 1]):
+            for k in (0, 2):                            # roll, yaw
+                step = raw[i, k] - raw[i - 1, k]
+                if step > 180.0:
+                    offset[k] -= 360.0
+                elif step < -180.0:
+                    offset[k] += 360.0
+        eul[i] = raw[i] + offset
+
+    for mask, why in (
+            (near_lock, f"pitch was within {90 - EULER_WARN_DEG:g} deg of +/-90 deg, so "
+                        f"roll and yaw are unreliable there (gimbal lock)"),
+            (folded & ~near_lock, "roll and yaw both read beyond +/-90 deg - the board most "
+                                  "likely tipped past 90 deg of pitch, so pitch counts back "
+                                  "down and roll and yaw jump by 180")):
+        if mask.any():
+            sp = [f"{t[s]:.1f}-{t[e - 1]:.1f} s" for s, e in spans(mask)]
+            more = f" and {len(sp) - 5} more" if len(sp) > 5 else ""
+            print(f"[{label}] WARNING: during {', '.join(sp[:5])}{more} {why}. Use the "
+                  f"'turn about the board's axes' values (rot_x/y/z_deg) instead.")
+    return eul, bad
 
 
 def quat_from_up(a):
@@ -287,8 +375,8 @@ def process(path, show_plots=False):
         #q = mahony(acc_i, gyr_rad, 1.0 / FS, n_init=n0)
         q = mahony_bidirectional(acc_i, gyr_rad, 1.0 / FS, n_init=n0)
         
-        eul = np.array([euler_deg(qq) for qq in q])
-        eul[:, 2] = np.degrees(np.unwrap(np.radians(eul[:, 2])))
+        eul, euler_bad = euler_angles(q, t - t[0], dev)  # roll, pitch, yaw (deg)
+        rot = board_axis_turns(q)                       # turn about board x, y, z
 
         # --- Algorithm / Math Debug Summary ---
         g_init = acc_i[:n0].mean(axis=0)
@@ -298,13 +386,17 @@ def process(path, show_plots=False):
         print(f"[DEBUG][{dev}][Orientation] Gyro bias (deg/s): x={bias[0]:+.4f}, y={bias[1]:+.4f}, z={bias[2]:+.4f}")
         print(f"[DEBUG][{dev}][Orientation] Initial accel g0 (g): [{g_init[0]:+.4f}, {g_init[1]:+.4f}, {g_init[2]:+.4f}] | |g0|={g_norm:.4f}g (err={g_norm-1.0:+.4f}g), tilt={tilt_deg:.2f} deg")
         print(f"[DEBUG][{dev}][Orientation] Mahony filter: KP={KP}, trust_band=1.0+/-{ACC_TRUST_BAND}g | final rel angle (deg): roll={eul[-1,0]:+.2f}, pitch={eul[-1,1]:+.2f}, yaw={eul[-1,2]:+.2f}")
+        print(f"[DEBUG][{dev}][Orientation] Final turn about the board's axes (deg): x={rot[-1,0]:+.2f}, y={rot[-1,1]:+.2f}, z={rot[-1,2]:+.2f} | roll/yaw unreliable for {euler_bad.mean()*100:.0f}% of the recording")
 
         rows.append(pd.DataFrame({
             "time_s": t - t[0], "device": dev,
             "qw": q[:, 0], "qx": q[:, 1], "qy": q[:, 2], "qz": q[:, 3],
             "roll_deg": eul[:, 0], "pitch_deg": eul[:, 1], "yaw_deg": eul[:, 2],
+            "rot_x_deg": rot[:, 0], "rot_y_deg": rot[:, 1], "rot_z_deg": rot[:, 2],
+            "euler_ok": (~euler_bad).astype(int),   # 0 = roll/yaw unreliable here
         }))
-        fig_data[dev] = {"t": t - t[0], "acc": acc_i, "gyro": gyr_i, "eul": eul}
+        fig_data[dev] = {"t": t - t[0], "acc": acc_i, "gyro": gyr_i, "eul": eul,
+                         "rot": rot, "euler_bad": euler_bad}
 
     if not rows:
         print("No usable board data in this file, so no orientation was computed.")
@@ -330,6 +422,32 @@ def process(path, show_plots=False):
         fig.savefig(fname, dpi=120)
         print(f"Wrote {fname}")
 
+    def orientation_plot(dev, d):
+        """Top: turn about the board's axes. Bottom: roll/pitch/yaw, red where unreliable."""
+        t, bad = d["t"], d["euler_bad"]
+        fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(10, 6.5), sharex=True)
+        for k, name in enumerate(("about x", "about y", "about z")):
+            ax1.plot(t, d["rot"][:, k], label=name, linewidth=1)
+        ax1.set_ylabel("turn (deg)")
+        ax1.set_title(f"{dev} - turn about the board's own axes since the start "
+                      f"(reliable at any angle)")
+        for k, name in enumerate(("roll", "pitch", "yaw")):
+            ax2.plot(t, d["eul"][:, k], label=name, linewidth=1)
+        for s, e in spans(bad):
+            ax2.axvspan(t[s], t[e - 1], color="tab:red", alpha=0.15, zorder=0)
+        ax2.set_ylabel("angle (deg)")
+        ax2.set_xlabel("time (s)")
+        ax2.set_title(f"{dev} - roll / pitch / yaw (relative to start)"
+                      + ("  -  red: unreliable here, see WARNING in the log"
+                         if bad.any() else ""))
+        for ax in (ax1, ax2):
+            ax.grid(alpha=.3)
+            ax.legend(loc="upper right")
+        fig.tight_layout()
+        fname = os.path.join(folder, f"{stem}_{dev}_orientation.png")
+        fig.savefig(fname, dpi=120)
+        print(f"Wrote {fname}")
+
     # One figure per board per signal type:
     #   <session>_<board>_acc.png, _gyro.png, _orientation.png
     for dev, d in fig_data.items():
@@ -337,8 +455,7 @@ def process(path, show_plots=False):
                   "acceleration (g)", "accelerometer")
         make_plot(dev, "gyro", d["t"], d["gyro"], ["x", "y", "z"],
                   "angular velocity (deg/s)", "gyroscope (raw)")
-        make_plot(dev, "orientation", d["t"], d["eul"], ["roll", "pitch", "yaw"],
-                  "angle (deg)", "orientation (relative to start)")
+        orientation_plot(dev, d)
 
     if show_plots:
         plt.show()

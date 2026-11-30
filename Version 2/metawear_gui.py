@@ -63,6 +63,7 @@ except ImportError:             # lets the logic be imported/tested without a di
 import record_two_metawear as rec
 import process_orientation as ori
 import process_position as pos
+import less_test as less
 
 
 # =============================================================================
@@ -96,15 +97,27 @@ class SessionController:
         self.events.put(("state", s))
 
     def _teardown(self):
-        for b in self.boards:
-            try:
-                b.stop()
-            except Exception as e:  # noqa: BLE001
-                print(f"[{b.label}] stop warning: {e}")
+        self._halt_then_stop(self.boards)
         for b in self.boards:
             b.disconnect()
             self.events.put(("board", b.label, "disconnected"))
         self.boards = []
+
+    @staticmethod
+    def _halt_then_stop(boards):
+        """Stop logging on all boards first (together), then download each. Keeps
+        the second board from logging extra while the first one downloads."""
+        for b in boards:
+            try:
+                if hasattr(b, "halt"):
+                    b.halt()
+            except Exception as e:  # noqa: BLE001
+                print(f"[{b.label}] stop warning: {e}")
+        for b in boards:
+            try:
+                b.stop()
+            except Exception as e:  # noqa: BLE001
+                print(f"[{b.label}] stop warning: {e}")
 
     # ---- connect / disconnect -----------------------------------------------------
     def connect(self, labels):
@@ -218,11 +231,8 @@ class SessionController:
             print(f"Recording error: {e}")
             traceback.print_exc()
         finally:
+            self._halt_then_stop(self.boards)
             for b in self.boards:
-                try:
-                    b.stop()
-                except Exception as e:  # noqa: BLE001
-                    print(f"[{b.label}] stop warning: {e}")
                 b.rec = None
             if recorder is not None:
                 recorder.close()
@@ -251,7 +261,41 @@ class SessionController:
             self._set_state("processing")
             self._process(path, track_z)
         self.events.put(("done", name))
-        self._set_state("ready")
+        if self._reconnect_if_needed(duration_s):
+            self._set_state("ready")
+
+    def _reconnect_if_needed(self, next_s):
+        """
+        The boards only erase their log memory when they disconnect, so recordings
+        in one connection add up until the memory is full and logging silently
+        stops. Reconnect (which erases it) when the next recording of next_s
+        seconds might not fit, or when the last download failed. Returns False if
+        the reconnect failed (state is then 'disconnected').
+        """
+        if not (rec.LOG_ON_BOARD and getattr(rec, "AUTO_RECONNECT", False)):
+            return True
+        todo = [(b, b.reconnect_reason(next_s)) for b in self.boards
+                if hasattr(b, "reconnect_reason")]
+        todo = [(b, why) for b, why in todo if why]
+        if not todo:
+            return True
+        self._set_state("connecting")
+        try:
+            for b, why in todo:
+                print(f"[{b.label}] reconnecting to erase its log memory ({why}) ...")
+                self.events.put(("board", b.label, "connecting"))
+                b.disconnect()
+                b.connect()
+                self.events.put(("board", b.label, "connected"))
+            print("Boards reconnected - ready for the next recording.")
+            return True
+        except Exception as e:  # noqa: BLE001
+            print(f"WARNING: automatic reconnect failed: {e}. Press Connect to try again.")
+            for b, _ in todo:
+                self.events.put(("board", b.label, "failed"))
+            self._teardown()
+            self._set_state("disconnected")
+            return False
 
     def _still_connected(self, board):
         try:
@@ -268,6 +312,8 @@ class SessionController:
         if hasattr(pos, "FLAT_PLANE"):                  # older script versions
             pos.FLAT_PLANE = not track_z
         print(f"Height (z) tracking for this run: {'ON' if track_z else 'OFF'}")
+        print(f"Stop detection for this run: "
+              f"{'worn on body' if getattr(pos, 'BODY_WORN', False) else 'table-top'}")
         for label, fn in (("orientation", ori.process), ("position", pos.process)):
             try:
                 print(f"Processing {label} ...")
@@ -276,6 +322,33 @@ class SessionController:
                 print(f"{label} processing failed: {e}")
                 traceback.print_exc()
         self._report_height(path, track_z)
+        self._process_knee_angle(path)
+
+    def _process_knee_angle(self, path):
+        """LESS step: with two boards in the recording, output the angle between
+        the sensors (femur vs tibia). Skipped for single-board recordings."""
+        try:
+            devs = list(pd.read_csv(path, usecols=["device"])["device"].unique())
+        except Exception:  # noqa: BLE001
+            devs = []
+        if len(devs) < 2:
+            print("Knee angle (LESS) step skipped: it needs two boards in the recording.")
+            return
+        # femur/tibia follow DEVICES order (left, right) when both are present
+        present = [d for d in rec.DEVICES if d in devs] or devs
+        less.FEMUR_LABEL, less.TIBIA_LABEL = present[0], present[1]
+        # Impacts are detected on the lower (tibia) sensor only: the F3 board.
+        impact_mac = "F3:FA:18:F7:61:32"
+        less.IMPACT_LABEL = next((lbl for lbl, mac in rec.DEVICES.items()
+                                  if mac.upper() == impact_mac and lbl in devs),
+                                 less.IMPACT_LABEL)
+        try:
+            print(f"Processing knee angle (LESS) between '{present[0]}' (femur) and "
+                  f"'{present[1]}' (tibia); impacts on '{less.IMPACT_LABEL}' ...")
+            less.process(path, show_plots=False)
+        except Exception as e:  # noqa: BLE001
+            print(f"knee angle (LESS) processing failed: {e}")
+            traceback.print_exc()
 
     def _report_height(self, path, track_z):
         """Read back the result and say plainly what height came out."""
@@ -384,6 +457,7 @@ class App:
         self.var_delay = tk.StringVar(value=f"{rec.START_DELAY_S:g}")
         self.var_process = tk.BooleanVar(value=True)
         self.var_trackz = tk.BooleanVar(value=True)
+        self.var_body = tk.BooleanVar(value=False)     # sensor worn on the body (knee)
         self.var_auto3d = tk.BooleanVar(value=False)   # open 3-D viewer after each test
         self.var_odr = tk.StringVar(value="200")
         self.var_acc_g = tk.StringVar(value="16")
@@ -472,6 +546,10 @@ class App:
             f, text="Track height (z) - untick for flat table-top work",
             variable=self.var_trackz)
         self.chk_trackz.pack(anchor="w", padx=6)
+        self.chk_body = ttk.Checkbutton(
+            f, text="Worn on body (e.g. knee) - looser stop detection for standing pauses",
+            variable=self.var_body)
+        self.chk_body.pack(anchor="w", padx=6)
         row = ttk.Frame(f)
         row.pack(fill="x", padx=6, pady=6)
         self.btn_record = ttk.Button(row, text="\u25cf Record", command=self._on_record)
@@ -576,6 +654,7 @@ class App:
                 "Recording '",
                 "Stopped early",
                 "Height (z) tracking",
+                "Stop detection",
                 "[DEBUG]",
                 "WARNING:",
             )
@@ -587,12 +666,18 @@ class App:
                 "failed:",
             )
 
+            # Any case: recording/download problems were printed as "stop warning: ..."
+            # or "Recording error: ..." and used to be left out of the saved log.
+            keep_any_case = ("warning", "error", "download", "reconnect",
+                             "board model", "gyro chip")
+
             raw_lines = self.log.get("1.0", "end").splitlines()
             clean_lines = [
                 ln.strip() for ln in raw_lines
                 if ln.strip() and (
                     ln.strip().startswith(keep_prefixes)
                     or any(sub in ln for sub in keep_substrings)
+                    or any(sub in ln.lower() for sub in keep_any_case)
                 )
             ]
 
@@ -609,6 +694,8 @@ class App:
         ori.SESSION_DIR = rec.SESSION_DIR
         ori.ORIENTATION_DIR = os.path.join(test_root, "Orientation")
         pos.POSITION_DIR = os.path.join(test_root, "Positioning")
+        if hasattr(less, "ANGLE_DIR"):
+            less.ANGLE_DIR = os.path.join(test_root, "LESS")
 
     def _on_browse_dir(self):
         init_dir = self.var_basedir.get() or HERE
@@ -642,6 +729,7 @@ class App:
         self.btn_reprocess.config(state="normal" if idle else "disabled")
         self.chk_process.config(state="normal" if idle else "disabled")
         self.chk_trackz.config(state="normal" if idle else "disabled")
+        self.chk_body.config(state="normal" if idle else "disabled")
         self.btn_browse.config(state="normal" if idle else "disabled")
         for e in self.entries:
             e.config(state="normal" if idle else "disabled")
@@ -825,14 +913,16 @@ class App:
     def _refresh_previews(self, stem):
         test_root = self._session_dir(stem)
         found = {}
-        for tag, folder in (("Positioning", os.path.join(test_root, "Positioning")),
+        for tag, folder in (("LESS", os.path.join(test_root, "LESS")),
+                            ("Positioning", os.path.join(test_root, "Positioning")),
                             ("Orientation", os.path.join(test_root, "Orientation"))):
             for f in sorted(glob.glob(os.path.join(folder, f"{stem}_*.png"))):
                 found[f"{tag}: {os.path.basename(f)}"] = f
 
         def rank(item):
             n = item[0]
-            return (0 if n.endswith("_all_xy.png") else
+            return (0 if n.endswith("_angle.png") else
+                    1 if n.endswith("_all_xy.png") else
                     1 if n.endswith("_xy.png") else
                     2 if n.endswith("_3d.png") else
                     3 if n.endswith("_z.png") else
@@ -901,7 +991,8 @@ class App:
         pos.FS = hz
         pos.ACC_RANGE_G = acc_g
         pos.IMPACT_G_THRESH = float(self.var_imp_g.get())
-        pos.IMPACT_JERK_THRESH = float(self.var_imp_jerk.get())       
+        pos.IMPACT_JERK_THRESH = float(self.var_imp_jerk.get())
+        pos.BODY_WORN = bool(self.var_body.get())   # stop-detection rule for this run
 
     # ---- closing -----------------------------------------------------------------------
     def _on_close(self):

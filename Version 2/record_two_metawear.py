@@ -79,6 +79,12 @@ GYRO_RANGE = GyroBoschRange._2000dps # _125dps ... _2000dps
 # False: live BLE streaming (packets can be dropped at high rates).
 LOG_ON_BOARD = True
 DOWNLOAD_STALL_S = 20.0             # give up if no log data arrives for this long
+# The board only erases its log memory when it DISCONNECTS (MetaWear SDK docs for
+# clearEntries), so recordings made during one connection add up. Measured on
+# 29 Nov 2026: the memory fills after ~35 s of accel + gyro at 200 Hz.
+LOG_CAPACITY_S = 35.0               # at 200 Hz; scaled automatically for other rates
+AUTO_RECONNECT = True               # GUI: reconnect after a recording when the memory
+                                    # may not fit the next one, or a download failed
 RESET_ON_CONNECT = True             # wipe old log data / loggers when connecting
                                     # (adds ~10-20 s per board; set False to skip)
 # ----------------------------------------------------------------------------
@@ -180,6 +186,10 @@ class Board:
         self._acc_logger = None
         self._gyro_logger = None
         self._t_rec = None          # perf_counter() when sampling started
+        self._rec_s = None          # how long this board logged (set by halt())
+        self._halted = False        # sampling/logging stopped but not yet downloaded
+        self.logged_s = 0.0         # seconds logged since the last connect (memory used)
+        self.download_problem = None  # reason text if the last download was incomplete
         self._last_rx = time.time()
         self.n_acc = 0
         self.n_gyro = 0
@@ -244,9 +254,11 @@ class Board:
         done = threading.Event()
         self._last_rx = time.time()
         last_pct = [-1]
+        state = {"left": None, "total": None}
 
         def progress(ctx, left, total):
             self._last_rx = time.time()
+            state["left"], state["total"] = left, total
             if total:
                 pct = int(100 * (total - left) / total)
                 if pct != last_pct[0] and (pct % 20 == 0 or pct == 100):
@@ -275,23 +287,54 @@ class Board:
         libmetawear.mbl_mw_logger_subscribe(self._gyro_logger, None, self._gyro_cb)
         print(f"[{self.label}] downloading recording from the board ...")
         libmetawear.mbl_mw_logging_download(b, 100, byref(handler))
+        stalled = False
         while not done.wait(1.0):
             if time.time() - self._last_rx > DOWNLOAD_STALL_S:
-                raise RuntimeError(f"[{self.label}] log download stalled")
+                stalled = True      # keep what arrived; report it below instead of raising
+                break
         sleep(0.5)      # let the last entries be delivered
         n_a, n_g = self.n_acc, self.n_gyro
-        print(f"[{self.label}] download complete in {time.time() - t_dl:.0f} s: "
-              f"{n_a} acc, {n_g} gyro samples, {unknown[0]} unrecognised entries" + " " * 10)
+        left, total = state["left"], state["total"]
+        if stalled:
+            self.download_problem = "the last download stopped before it finished"
+            got = (f"{100 * (total - left) / total:.0f}% ({total - left} of {total} entries)"
+                   if total else "0% (the board never said how much it had logged)")
+            print(f"[{self.label}] WARNING: download stopped at {got} - nothing arrived "
+                  f"for {DOWNLOAD_STALL_S:g} s. Kept {n_a} acc and {n_g} gyro samples; "
+                  f"the rest of this recording is lost. Likely causes: weak Bluetooth "
+                  f"signal (keep the laptop within ~1 m, with nothing - including a "
+                  f"person - between it and the board) or a low battery.")
+        else:
+            print(f"[{self.label}] download complete in {time.time() - t_dl:.0f} s: "
+                  f"{n_a} acc, {n_g} gyro samples, {unknown[0]} unrecognised entries"
+                  + " " * 10)
         if n_a == 0 or n_g == 0 or abs(n_a - n_g) > 0.02 * max(n_a, n_g):
+            self.download_problem = self.download_problem or "the last recording came back empty or incomplete"
             print(f"[{self.label}] WARNING: acc and gyro sample counts differ or one is "
                   f"missing - this recording is incomplete. Do not use it for processing.")
-        if rec_s:
+        if rec_s and not stalled:
             got_s = n_a / ACC_ODR_HZ
             if rec_s - got_s > max(1.0, 0.1 * rec_s):
+                self.download_problem = "its log memory was full"
                 print(f"[{self.label}] WARNING: only {got_s:.1f} s of data came back from a "
-                      f"{rec_s:.1f} s recording. The board's log memory is probably full "
-                      f"(it seems to be erased only when the board connects). Disconnect "
-                      f"and reconnect the board, then record again.")
+                      f"{rec_s:.1f} s recording. The board's log memory was probably full: "
+                      f"it is only erased when the board disconnects, so recordings in one "
+                      f"connection add up (~{self.log_capacity_s():.0f} s at this rate).")
+
+    def log_capacity_s(self):
+        """Approximate seconds of accel + gyro the log memory holds at the current rate."""
+        return LOG_CAPACITY_S * 200.0 / ACC_ODR_HZ
+
+    def reconnect_reason(self, next_s):
+        """Why the board should be reconnected (erasing its memory) before the next
+        recording of next_s seconds, or None if it can carry on."""
+        if self.download_problem:
+            return self.download_problem
+        cap = self.log_capacity_s()
+        if self.logged_s + next_s > cap:
+            return (f"{self.logged_s:.0f} s already recorded since connecting, so a "
+                    f"{next_s:g} s recording might not fit in its ~{cap:.0f} s memory")
+        return None
 
     def _remove_loggers(self):
         for name in ("_acc_logger", "_gyro_logger"):
@@ -320,6 +363,8 @@ class Board:
         if LOG_ON_BOARD and RESET_ON_CONNECT:
             self._reset_board()
             self._open()
+        self.logged_s = 0.0             # memory was erased by the disconnect/reset
+        self.download_problem = None
         print(f"[{self.label}] connected")
 
     def _reset_board(self):
@@ -410,26 +455,53 @@ class Board:
         self.started = True
         self._t_rec = time.perf_counter()
 
+    def halt(self):
+        """
+        Phase 1 of stopping: stop sampling and logging on THIS board right away,
+        without downloading. With two boards this lets both stop at the same time;
+        otherwise the second board keeps logging to its flash for the whole time
+        the first board is downloading (which can be 10+ s), so it ends up with
+        far more data than intended. Downloading is done later by stop().
+        """
+        if not self.started:
+            return
+        b = self.board
+        self._rec_s = time.perf_counter() - self._t_rec if self._t_rec else None
+        self.logged_s += self._rec_s or 0.0
+        libmetawear.mbl_mw_acc_stop(b)
+        self._gyro("stop")(b)
+        libmetawear.mbl_mw_acc_disable_acceleration_sampling(b)
+        self._gyro("disable_rotation_sampling")(b)
+        if LOG_ON_BOARD:
+            libmetawear.mbl_mw_logging_stop(b)
+            # MetaMotion/MMS boards hold the most recent log data in a RAM page and
+            # only write it to flash on a "page flush". Without the flush, the TAIL
+            # of the recording (e.g. standing back up at the end) stays in RAM and
+            # never downloads. The SDK makes this call a no-op on boards that don't
+            # use RAM pages, so flush ALWAYS rather than guessing from the model
+            # name - the old `"MetaMotion S" in model_name` check skipped this right
+            # board (model 8), which is why its ending never came across.
+            libmetawear.mbl_mw_logging_flush_page(b)
+            sleep(1.0)                              # let the flash write finish
+        self.started = False
+        self._halted = True
+
     def stop(self):
+        """
+        Phase 2: download the logged data (if any) and release the loggers /
+        subscriptions. Calls halt() first if it hasn't run yet, so a single board
+        can still be stopped with one call. For two boards, call halt() on BOTH
+        first (so they stop together), then stop() on each to download them.
+        """
         b = self.board
         try:
             if self.started:
-                rec_s = time.perf_counter() - self._t_rec if self._t_rec else None
-                libmetawear.mbl_mw_acc_stop(b)
-                self._gyro("stop")(b)
-                libmetawear.mbl_mw_acc_disable_acceleration_sampling(b)
-                self._gyro("disable_rotation_sampling")(b)
-                self.started = False
-                if LOG_ON_BOARD:
-                    libmetawear.mbl_mw_logging_stop(b)
-                    if "MetaMotion S" in self.model_name:
-                        # MetaMotion S buffers log data in RAM pages; write the
-                        # partial last page to flash or it is not downloaded
-                        libmetawear.mbl_mw_logging_flush_page(b)
-                        sleep(1.0)
-                    self._download(rec_s)
+                self.halt()
+            if self.configured and LOG_ON_BOARD and self._halted:
+                self._download(self._rec_s)
         finally:
             self.started = False
+            self._halted = False
             if self.configured:
                 if LOG_ON_BOARD:
                     self._remove_loggers()
@@ -514,6 +586,13 @@ def main():
         print(f"\nERROR: {e}")
 
     finally:
+        # Stop logging on every board FIRST (fast, together), then download each,
+        # so a board isn't left logging while another downloads.
+        for b in boards:
+            try:
+                b.halt()
+            except Exception as e:  # noqa: BLE001
+                print(f"[{b.label}] stop warning: {e}")
         for b in boards:
             try:
                 b.stop()
