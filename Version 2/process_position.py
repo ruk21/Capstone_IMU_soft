@@ -260,14 +260,16 @@ def process(path, show_plots=False):
             lin = (rotate(q, acc_g) - g0) * G               # linear accel, m/s^2
             a = lin @ basis                                 # (x, y, vertical)
 
-            # Reject centripetal / tilt-leakage micro-accel during pure rotations
-            g_mag = np.linalg.norm(gyr, axis=1)
-            a_mag = np.linalg.norm(a[:, :2], axis=1)
-            pure_spin = (g_mag > 20.0) & (a_mag < 0.65)
-            a[pure_spin] = 0.0
 
-            # Suppress tiny sub-threshold sensor noise floor (< 0.08 m/s^2)
-            a[np.abs(a) < 0.08] = 0.0
+            """ Was implemented during rotation only to delete acceleration/drift during pure rotations but is no longer needed for real tests"""
+            # # Reject centripetal / tilt-leakage micro-accel during pure rotations
+            # g_mag = np.linalg.norm(gyr, axis=1)
+            # a_mag = np.linalg.norm(a[:, :2], axis=1)
+            # pure_spin = (g_mag > 20.0) & (a_mag < 0.65)
+            # a[pure_spin, : 2] = 0.0
+
+            # # Suppress tiny sub-threshold sensor noise floor (< 0.08 m/s^2)
+            # a[np.abs(a) < 0.08] = 0.0
 
             if flat or not TRACK_Z:
                 a[:, 2] = 0.0
